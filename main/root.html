@@ -217,6 +217,9 @@ progress {
 		<p>
 			<button data-lang="B00" onclick="savecfg()"></button>
 			<button data-lang="B01" onpointerdown="resetcfg()" onpointerup="resetcfg(true)" onpointerleave="resetcfg(true)" onpointercancel="resetcfg(true)"></button>
+			<button data-lang="B06" onclick="backupcfg()"></button>
+			<button data-lang="B07" onclick="document.getElementById('cfgfile').click()"></button>
+			<input type="file" id="cfgfile" accept=".txt,text/plain" style="display:none" onchange="restorecfg(files[0]), value = ''">
 			<span class="result" id="result1"></span>
 		</p>
 		<hr>
@@ -327,6 +330,7 @@ const deps = [
 ];
 
 let strs, ws, bn, bi, rt, ival, timer, target, throtval, delayed, blocked, tabnum, tabvis = {};
+let cfgvals = {}, cfginfo, restore, restored;
 
 async function fetchlang(lang) {
 	const data = await fetch(`?${lang}`);
@@ -439,6 +443,7 @@ function resettimer(n) {
 	if (n && n != tabnum) return;
 	clearTimeout(timer);
 	timer = setTimeout(() => {
+		abortrestore();
 		ws.onopen = null;
 		ws.onmessage = null;
 		ws.onclose = null;
@@ -503,6 +508,7 @@ function handler1(data, key, val) { // 'get', 'set'
 		return;
 	}
 	[key, val] = data[0].split(': ');
+	cfgvals[key] = val;
 	if (key in bitvals) {
 		const elems = document.getElementsByClassName('field_' + key);
 		for (let i = 0; i < elems.length; ++i) elems[i].checked = val & 1 << i;
@@ -519,7 +525,11 @@ function handler1(data, key, val) { // 'get', 'set'
 }
 
 function handler2(ok) { // 'save', 'reset'
-	setresult(tabnum, ok, ok ? 'S18' : 'S19', 3);
+	if (restored) { // Save after restore
+		if (ok && restored.length) setresult(1, null, `${strs['S33']} ${restored.join(', ')}`);
+		else setresult(1, ok, ok ? 'S18' : 'S19', 3);
+		restored = null;
+	} else setresult(tabnum, ok, ok ? 'S18' : 'S19', 3);
 	send('show\n');
 }
 
@@ -527,13 +537,16 @@ const handlers = {
 	info: (data) => {
 		if (!data) return;
 		document.getElementById('info').innerHTML = data.join('<br>');
+		cfginfo = data[0];
 		resettimer(1);
 	},
 	show: (data) => {
 		if (!data) return;
 		const res = [];
+		cfgvals = {};
 		for (let i = 0; i < data.length; ++i) {
 			const [key, val] = data[i].split(': ');
+			cfgvals[key] = val;
 			res.push('<tr>');
 			res.push(`<td><label for="field_${key}" id="label_${key}">${key}</label></td>`);
 			res.push(`<td class="min">${getfield(key, val)} <span class="hint" data-lang="${key}">${strs[key] || ''}</span></td>`);
@@ -544,7 +557,10 @@ const handlers = {
 		showtab(1);
 	},
 	get: handler1,
-	set: handler1,
+	set: (data, key, val) => {
+		handler1(data, key, val);
+		if (restore && !--restore.pending) restorepass();
+	},
 	save: handler2,
 	reset: handler2,
 	throt: (ok, val) => {
@@ -613,6 +629,7 @@ function connect() {
 		handlers[cmd](data.length && data.pop() == 'OK' ? data : null, ...args);
 	}
 	ws.onclose = () => {
+		abortrestore();
 		hidetab();
 		resettimer();
 	}
@@ -635,6 +652,7 @@ function setvolume(val) {
 }
 
 function savecfg() {
+	if (restore) return;
 	send('save\n');
 }
 
@@ -643,9 +661,83 @@ function resetcfg(cancel) {
 		clearTimeout(rt);
 		bn = 8;
 	}
-	if (cancel) return;
+	if (cancel || restore) return;
 	rt = setTimeout(() => {rt = null, send('reset\n')}, 2000);
 	setresult(1, null, 'S29', 5);
+}
+
+function backupcfg() {
+	if (restore) return;
+	const keys = Object.keys(cfgvals);
+	if (!keys.length) {
+		setresult(1, null, 'S30', 3);
+		return;
+	}
+	const date = new Date();
+	const pad = (n) => String(n).padStart(2, '0');
+	const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+	const name = (cfginfo || '').match(/\[(.*)\]$/);
+	const lines = [`# ${cfginfo || 'ESCape32'}`, `# ${date.toISOString()}`];
+	keys.forEach(key => {
+		if (cfgvals[key]) lines.push(`set ${key} ${cfgvals[key]}`); // Empty values can't be set
+	});
+	lines.push('save', '');
+	const blob = new Blob([lines.join('\n')], {type: 'text/plain'});
+	const link = document.createElement('a');
+	link.href = URL.createObjectURL(blob);
+	link.download = ['escape32', name && name[1], stamp].filter(x => x).join('-').replace(/[^\w.-]+/g, '_') + '.txt';
+	document.body.appendChild(link);
+	link.click();
+	link.remove();
+	setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function restorecfg(file) {
+	if (!file || restore) return;
+	const fr = new FileReader();
+	fr.onload = () => {
+		// Only 'set <param> <value>' lines are replayed; comments, 'save' and anything else are ignored
+		const vals = {}, skipped = [];
+		fr.result.split(/\r?\n/).forEach(line => {
+			const args = line.trim().split(/\s+/);
+			if (args.length != 3 || args[0] != 'set' || !/^\w+$/.test(args[1])) return;
+			const [, key, val] = args;
+			if (key in cfgvals) vals[key] = val;
+			else if (!skipped.includes(key)) skipped.push(key); // Unknown parameter
+		});
+		if (!Object.keys(vals).length && !skipped.length) {
+			setresult(1, null, 'S31', 3);
+			return;
+		}
+		restore = {vals, skipped, pass: 0};
+		setresult(1, null, 'S32');
+		restorepass();
+	}
+	fr.readAsText(file);
+}
+
+function restorepass() {
+	// Values are clamped against each other on the ESC (e.g. 'throt_mid' within 'throt_min'..'throt_max'),
+	// so keep re-applying mismatched values until they settle.
+	const keys = Object.keys(cfgvals).filter(key => key in restore.vals && cfgvals[key] !== restore.vals[key]);
+	if (keys.length && restore.pass < 3) {
+		++restore.pass;
+		restore.pending = keys.length;
+		keys.forEach(key => send(`set ${key} ${restore.vals[key]}\n`));
+		return;
+	}
+	restored = restore.skipped.concat(keys);
+	const changed = restore.pass;
+	restore = null;
+	if (changed) send('save\n');
+	else handler2(true);
+}
+
+function abortrestore() {
+	if (!restore && !restored) return;
+	restore = null;
+	restored = null;
+	setresult(1, false, 'S19', 3);
 }
 
 function parsemusic() {
